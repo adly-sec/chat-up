@@ -1,4 +1,15 @@
 config.json
 state.json
+*.db
+*.db-shm
+*.db-wal
+data/
+.env
+.env.*
+.venv/
+venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/

@@ -1,18 +1,27 @@
 # نظام الحضور – كلية التربية النوعية، جامعة أسيوط
 
-تم فصل الواجهة عن الخادم: الواجهة React + Vite، بينما بقي Flask مسؤولاً عن التحقق من PIN وGPS وتسجيل الحضور وإرسال الإشعارات وإدارة الجلسات.
+نظام إلكتروني لتسجيل ومتابعة الحضور والانصراف بالتحقق الجغرافي (GPS) ورمز QR المتجدد، بواجهة **React + Vite** وخادم **Flask** وتخزين ذري (**SQLite WAL** أو **Upstash Redis**).
 
-## تشغيل الواجهة أثناء التطوير
+## التشغيل السريع للتطوير
 
-1. شغّل خادم Flask على المنفذ 5000 بعد ضبط إعداداته.
-2. من مجلد `frontend` نفّذ:
+1. أنشئ ملف الإعدادات انطلاقاً من [config.example.json](config.example.json):
    ```bash
+   cp config.example.json config.json
+   ```
+2. ثبّت اعتماديات Python وشغّل الخادم:
+   ```bash
+   python3 -m venv .venv
+   .venv/bin/pip install -r requirements-dev.txt
+   .venv/bin/python app.py
+   ```
+3. لتشغيل واجهة التطوير مع Vite:
+   ```bash
+   cd frontend
    npm install
    npm run dev
    ```
-3. افتح عنوان Vite الذي يظهر في الطرفية. مسارات `/api` تُحوّل تلقائياً إلى Flask.
 
-## بناء نسخة النشر
+## بناء نسخة الإنتاج والنشر
 
 ```bash
 cd frontend
@@ -20,22 +29,39 @@ npm install
 npm run build
 ```
 
-ثم شغّل Flask من مجلد المشروع. سيقدّم `/` و`/admin` ملفات React المبنية من `frontend/dist`.
+ثم شغّل الخادم عبر Gunicorn:
+```bash
+gunicorn -w 2 -b 0.0.0.0:5000 app:app
+```
 
-## ربط الكلية ونطاق GPS
+سيخدم Flask ملفات الواجهة المبنية من `frontend/dist` على `/` و`/admin`.
 
-- اسم الكلية: كلية التربية النوعية – جامعة أسيوط.
-- العنوان المنشور: شارع كورنيش النيل، الحمراء، أسيوط، مصر.
-- خريطة الواجهة مرتبطة بمدخل الكلية المحدد في خرائط Google (Place ID: `ChIJuU6QAY0LRRQRYPJ2TqUdTSE`).
-- التحقق الفعلي من الحضور لا يعتمد على إطار الخريطة؛ بل على `center.lat` و`center.lon` في إعداد `ATT_CONFIG_JSON` أو ملف `config.json`، مع `radius_m` (الافتراضي في الخادم 200 متر).
-- احتفظ بإحداثيات المركز المعتمدة في إعداداتك الحالية، أو حدّثها إلى إحداثيات مدخل/مبنى الكلية الذي تريد اعتماده. لا تستخدم إحداثيات تقديرية من اسم المكان؛ يجب اعتماد نقطة GPS الدقيقة من دبوس الخريطة قبل تفعيل التحقق الجغرافي.
+## متغيرات البيئة المهمة
 
-## متغيرات التشغيل الموجودة
+| المتغير | الوظيفة |
+| --- | --- |
+| `ATT_CONFIG_JSON` أو `ATT_CONFIG` | إعدادات الكلية والموقع والدوام (`work_start`, `grace_minutes`, `radius_m`) |
+| `ATT_PEOPLE_JSON` | قائمة الأعضاء الاختيارية (تُدعم أرقام PIN المشفرة بصيغة `scrypt:...`) |
+| `ATT_ADMINS_JSON` | حسابات الإدارة (`role`: `admin` أو `viewer`) |
+| `ATT_SESSION_SECRET` | مفتاح توقيع الجلسات (32 حرفاً على الأقل) |
+| `ATT_QR_SECRET` | تفعيل رمز QR المتجدد تلقائياً لمنع تزييف GPS (اختياري، يُلزم QR عند ضبطه ما لم يكن `require_qr: false`) |
+| `ATT_DB_PATH` | مسار قاعدة بيانات SQLite (الافتراضي `data/attendance.db`) |
+| `UPSTASH_REDIS_REST_URL` / `_TOKEN` | استخدام Upstash Redis (قوائم ذرية بدون فقدان بيانات) |
+| `ATT_CORS_ORIGINS` | قائمة نطاقات CORS المسموحة (مفصولة بفاصلة، لا تُطبّق على `/api/admin/*`) |
+| `ATT_SYNC_EMAIL` | اضبطها `1` في البيئات السحابية Serverless لإرسال الإيميل قبل انتهاء الطلب |
+| `ATT_TRUST_PROXY` | اضبطها `1` فقط خلف Reverse Proxy موثوق لقراءة `X-Forwarded-For` |
+| `ATT_ALLOW_QUERY_TOKEN` | اضبطها `1` فقط للتوافق مع عملاء قدماء يمررون `?token=` إلى `/api/records` (الأفضل Header `Authorization: Bearer`) |
 
-تظل إعدادات المشروع الخلفية كما هي، ومنها `ATT_CONFIG_JSON` أو `ATT_CONFIG`، و`ATT_ADMINS_JSON`، و`ATT_SESSION_SECRET`، وإعدادات البريد والتخزين الاختيارية. لا تضع كلمات المرور أو PINs داخل كود React.
+## توليد كلمات مرور وPINs مشفرة
 
-## ملاحظات أمنية
+```bash
+python3 scripts/hash_credentials.py pin 1234
+python3 scripts/hash_credentials.py admin dean "StrongPassword!" --name "عميد الكلية" --role admin
+python3 scripts/hash_credentials.py secret
+```
 
-- أسماء المستخدمين المعروضة في صفحة التسجيل فقط؛ لا يتم إرسال PINs إلى المتصفح.
-- التحقق من PIN والمسافة يتم على الخادم.
-- استخدم HTTPS لأن المتصفحات تشترط سياقاً آمناً في معظم حالات استخدام GPS.
+## تشغيل الاختبارات التلقائية
+
+```bash
+.venv/bin/pytest -v
+```

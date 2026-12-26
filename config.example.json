@@ -1,0 +1,26 @@
+{
+  "center": {
+    "lat": 27.1869,
+    "lon": 31.1837
+  },
+  "radius_m": 200,
+  "max_accuracy_m": 100,
+  "min_gap_seconds": 120,
+  "work_start": "09:00",
+  "grace_minutes": 15,
+  "require_qr": false,
+  "qr_step_seconds": 60,
+  "admin_key": "REPLACE_WITH_AT_LEAST_32_RANDOM_CHARS",
+  "sender_email": "attendance@example.com",
+  "supervisor_emails": [
+    "supervisor@example.com"
+  ],
+  "people": {
+    "ahmed_ali": {
+      "name": "د. أحمد علي",
+      "title": "أستاذ مساعد",
+      "greet": "صباح الخير يا دكتور",
+      "pin": "scrypt:REPLACE_USING_scripts/hash_credentials.py"
+    }
+  }
+}
