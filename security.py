@@ -244,8 +244,8 @@ def normalize_mac(mac: str) -> str:
 
 
 def client_ip(req) -> str:
-    """Resolve client IP without trusting spoofable headers unless ATT_TRUST_PROXY=1."""
-    if os.environ.get("ATT_TRUST_PROXY") == "1":
+    """Resolve client IP without trusting spoofable headers unless behind Vercel or ATT_TRUST_PROXY=1."""
+    if os.environ.get("ATT_TRUST_PROXY") == "1" or os.environ.get("VERCEL"):
         forwarded = req.headers.get("X-Forwarded-For", "")
         if forwarded:
             return forwarded.split(",")[0].strip()[:64]

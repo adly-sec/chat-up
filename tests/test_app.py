@@ -524,3 +524,32 @@ def test_heartbeat_and_router_webhook_presence_tracking(client, env_setup, monke
     assert any(a["alert_type"] == "returned" for a in dash2["alerts"])
 
 
+def test_vercel_serverless_defaults(client, env_setup, monkeypatch):
+    import storage
+
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("ATT_DB_PATH", raising=False)
+    monkeypatch.delenv("ATT_STATE", raising=False)
+    assert storage._db_path() == "/tmp/attendance.db"
+
+    # Re-point test DB to tmp_path while keeping VERCEL=1 to verify X-Forwarded-For Wi-Fi check
+    monkeypatch.setenv("ATT_DB_PATH", str(env_setup["db_file"]))
+    cfg = dict(env_setup["config"])
+    cfg["wifi"] = {
+        "ssid": "FSE-Assiut-WiFi",
+        "require_wifi": True,
+        "allowed_cidrs": ["41.33.120.5/32"],
+    }
+    monkeypatch.setenv("ATT_CONFIG_JSON", json.dumps(cfg))
+
+    ok = client.post(
+        "/api/scan",
+        json={"person": "u1", "pin": "1234", "lat": 27.1869, "lon": 31.1837, "acc": 15},
+        headers={"X-Forwarded-For": "41.33.120.5, 10.0.0.1"},
+        environ_base={"REMOTE_ADDR": "10.0.0.1"},
+    )
+    assert ok.status_code == 200
+    assert ok.get_json()["method"] == "wifi+gps"
+
+
+

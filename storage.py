@@ -61,6 +61,8 @@ def _db_path() -> str:
     state = os.environ.get("ATT_STATE")
     if state:
         return state + ".db" if state.endswith(".json") else state
+    if os.environ.get("VERCEL"):
+        return "/tmp/attendance.db"
     return os.path.join(HERE, "data", "attendance.db")
 
 
