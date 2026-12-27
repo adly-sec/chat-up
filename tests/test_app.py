@@ -368,3 +368,159 @@ def test_admin_login_rate_limit_isolated_per_ip(client):
     )
     assert ok.status_code == 200
 
+
+# ---------- Wi-Fi QR, CIDR Enforcement, 150m Radius, Heartbeat, & Router Webhook ----------
+def test_wifi_qr_escaping_and_cidr_enforcement(client, env_setup, monkeypatch):
+    from security import ip_in_cidrs, make_wifi_qr_payload
+
+    payload = make_wifi_qr_payload("FSE;Lab:1", "P@ss\\word;1", "WPA", hidden=True)
+    assert payload == r"WIFI:T:WPA;S:FSE\;Lab\:1;P:P@ss\\word\;1;H:true;;"
+    assert ip_in_cidrs("192.168.10.55", ["192.168.10.0/24"]) is True
+    assert ip_in_cidrs("10.5.5.5", ["192.168.10.0/24"]) is False
+
+    # Configure college Wi-Fi & 150m radius
+    cfg = dict(env_setup["config"])
+    cfg["radius_m"] = 150
+    cfg["wifi"] = {
+        "ssid": "FSE-Assiut-WiFi",
+        "password": "CollegeWiFi#2026",
+        "security": "WPA",
+        "require_wifi": True,
+        "allowed_cidrs": ["192.168.10.0/24"],
+        "webhook_secret": "router_webhook_secret_32_characters_long",
+    }
+    monkeypatch.setenv("ATT_CONFIG_JSON", json.dumps(cfg))
+
+    # Captive portal probes redirect to /?portal=1
+    for probe in ("/generate_204", "/hotspot-detect.html", "/connecttest.txt"):
+        r = client.get(probe)
+        assert r.status_code == 302
+        assert r.headers["Location"].endswith("/?portal=1")
+
+    # Outside Wi-Fi CIDR -> blocked (403)
+    blocked = client.post(
+        "/api/scan",
+        json={"person": "u1", "pin": "1234", "lat": 27.1869, "lon": 31.1837, "acc": 15},
+        environ_base={"REMOTE_ADDR": "41.33.99.99"},
+    )
+    assert blocked.status_code == 403
+    assert blocked.get_json()["wifi_blocked"] is True
+
+    # On college Wi-Fi but ~180m away (> 150m limit) -> blocked (403)
+    too_far = client.post(
+        "/api/scan",
+        json={"person": "u1", "pin": "1234", "lat": 27.1886, "lon": 31.1837, "acc": 15},
+        environ_base={"REMOTE_ADDR": "192.168.10.42"},
+    )
+    assert too_far.status_code == 403
+
+    # On college Wi-Fi & inside 150m -> succeeds and returns presence_token
+    ok = client.post(
+        "/api/scan",
+        json={"person": "u1", "pin": "1234", "lat": 27.1869, "lon": 31.1837, "acc": 15},
+        environ_base={"REMOTE_ADDR": "192.168.10.42"},
+    )
+    assert ok.status_code == 200
+    body = ok.get_json()
+    assert body["method"] == "wifi+gps"
+    assert body["radius_m"] == 150
+    assert body["presence_token"]
+
+    # Admin QR endpoint returns standard WIFI: QR payload
+    client.post("/api/admin/login", json={"user": "boss", "password": "AdminPass#123"})
+    qr_res = client.get("/api/admin/qr").get_json()
+    assert qr_res["wifi"]["enabled"] is True
+    assert qr_res["wifi"]["ssid"] == "FSE-Assiut-WiFi"
+    assert qr_res["wifi"]["qr_payload"].startswith("WIFI:T:WPA;S:FSE-Assiut-WiFi;")
+
+
+def test_heartbeat_and_router_webhook_presence_tracking(client, env_setup, monkeypatch):
+    cfg = dict(env_setup["config"])
+    cfg["radius_m"] = 150
+    cfg["wifi"] = {
+        "ssid": "FSE-Assiut-WiFi",
+        "password": "CollegeWiFi#2026",
+        "require_wifi": True,
+        "allowed_cidrs": ["192.168.10.0/24"],
+        "webhook_secret": "router_webhook_secret_32_characters_long",
+    }
+    monkeypatch.setenv("ATT_CONFIG_JSON", json.dumps(cfg))
+
+    # 1. Router reports device connected on college Wi-Fi (binds IP <-> MAC)
+    wh_headers = {"X-Network-Secret": "router_webhook_secret_32_characters_long"}
+    assert client.post("/api/network/webhook", json={"event": "connected"}).status_code == 403
+    r_conn = client.post(
+        "/api/network/webhook",
+        headers=wh_headers,
+        json={"event": "connected", "ip": "192.168.10.77", "mac": "aa-bb-cc-dd-ee-01"},
+    )
+    assert r_conn.status_code == 200
+
+    # 2. Staff scans arrival from 192.168.10.77 -> automatically binds MAC
+    scan = client.post(
+        "/api/scan",
+        json={"person": "u1", "pin": "1234", "lat": 27.1869, "lon": 31.1837, "acc": 10},
+        environ_base={"REMOTE_ADDR": "192.168.10.77"},
+    )
+    assert scan.status_code == 200
+    ptok = scan.get_json()["presence_token"]
+
+    # 3. Heartbeat inside 150m on Wi-Fi -> in_zone
+    hb_ok = client.post(
+        "/api/presence/heartbeat",
+        json={"presence_token": ptok, "lat": 27.1870, "lon": 31.1837, "acc": 12},
+        environ_base={"REMOTE_ADDR": "192.168.10.77"},
+    )
+    assert hb_ok.status_code == 200
+    assert hb_ok.get_json()["status"] == "in_zone"
+
+    # 4. Heartbeat outside 150m -> out_of_zone violation!
+    hb_out = client.post(
+        "/api/presence/heartbeat",
+        json={"presence_token": ptok, "lat": 27.1900, "lon": 31.1837, "acc": 12},
+        environ_base={"REMOTE_ADDR": "192.168.10.77"},
+    )
+    assert hb_out.status_code == 200
+    assert hb_out.get_json()["status"] == "out_of_zone"
+    assert hb_out.get_json()["in_zone"] is False
+
+    # 5. Heartbeat from mobile data IP -> wrong_network violation!
+    hb_net = client.post(
+        "/api/presence/heartbeat",
+        json={"presence_token": ptok, "lat": 27.1869, "lon": 31.1837, "acc": 12},
+        environ_base={"REMOTE_ADDR": "41.33.10.20"},
+    )
+    assert hb_net.status_code == 200
+    assert hb_net.get_json()["status"] == "wrong_network"
+
+    # 6. Router webhook reports MAC disconnected (even with locked screen!) -> disconnected
+    r_disc = client.post(
+        "/api/network/webhook",
+        headers=wh_headers,
+        json={"event": "disconnected", "mac": "AA:BB:CC:DD:EE:01", "ip": "192.168.10.77"},
+    )
+    assert r_disc.status_code == 200
+    assert r_disc.get_json()["matched"] == 1
+
+    # 7. Admin dashboard sees live_zone = disconnected + recorded alerts
+    client.post("/api/admin/login", json={"user": "boss", "password": "AdminPass#123"})
+    dash = client.get("/api/admin/data").get_json()
+    u1_sum = next(s for s in dash["summary"] if s["id"] == "u1")
+    assert u1_sum["live_zone"]["status"] == "disconnected"
+    assert u1_sum["live_zone"]["mac"] == "AA:BB:CC:DD:EE:01"
+    alert_types = {a["alert_type"] for a in dash["alerts"]}
+    assert {"out_of_zone", "wrong_network", "disconnected"}.issubset(alert_types)
+
+    # 8. Router reports device reconnected -> status returns to in_zone and logs returned
+    r_back = client.post(
+        "/api/network/webhook",
+        headers=wh_headers,
+        json={"event": "connected", "mac": "AA:BB:CC:DD:EE:01", "ip": "192.168.10.77"},
+    )
+    assert r_back.status_code == 200
+    dash2 = client.get("/api/admin/data").get_json()
+    u1_sum2 = next(s for s in dash2["summary"] if s["id"] == "u1")
+    assert u1_sum2["live_zone"]["status"] == "in_zone"
+    assert any(a["alert_type"] == "returned" for a in dash2["alerts"])
+
+

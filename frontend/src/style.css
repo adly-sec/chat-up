@@ -879,6 +879,110 @@ td {
   color: var(--red);
 }
 
+.wifi-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 13px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+
+.wifi-banner.ok {
+  background: #eaf2fb;
+  color: var(--blue);
+}
+
+.wifi-banner.blocked {
+  background: #fff0ef;
+  color: var(--red);
+}
+
+.presence-card {
+  margin-top: 16px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid #ccebd8;
+  background: #f2fbf6;
+  color: #11633b;
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.presence-card.alert {
+  border-color: #f8c6c2;
+  background: #fff2f1;
+  color: #a12a21;
+}
+
+.presence-card p {
+  margin: 6px 0 4px;
+}
+
+.presence-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tiny-btn {
+  margin-inline-start: auto;
+  padding: 4px 9px;
+  font-size: 11px;
+}
+
+.stats-grid.six-cols {
+  grid-template-columns: repeat(6, 1fr);
+}
+
+.stat-card.stat-danger {
+  border-color: #f8c6c2;
+  background: #fff7f6;
+}
+
+.stat-card.stat-danger .stat-icon {
+  background: #ffe4e2;
+  color: var(--red);
+}
+
+.stat-card.stat-danger strong {
+  color: var(--red);
+}
+
+.zone-cell {
+  display: grid;
+  gap: 3px;
+}
+
+.zone-sub {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.activity-dot.alert {
+  background: var(--red);
+}
+
+.qr-layout {
+  display: grid;
+  gap: 16px;
+}
+
+.check-pills {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+@media (max-width: 1150px) {
+  .stats-grid.six-cols {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
 @media (max-width: 1000px) {
   .stats-grid {
     grid-template-columns: repeat(3, 1fr);
