@@ -1,14 +1,17 @@
-"""Security helpers: scrypt password/PIN hashing, sessions, rotating QR tokens, and tokens."""
+"""Security helpers: scrypt hashing, sessions, Wi-Fi CIDR/QR, presence tokens, and rotating QR."""
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
+import re
 import secrets
 import time
 
 SESSION_HOURS = 8
 DUMMY_SALT_HEX = "00" * 16
+MAC_CLEAN_RE = re.compile(r"[^0-9a-fA-F]")
 
 
 def _b64(data: bytes) -> str:
@@ -96,6 +99,34 @@ def parse_session(token: str, secret: bytes, now: float | None = None) -> dict |
     return data
 
 
+def make_presence_token(person: str, day_str: str, secret: bytes, hours: int = 16, now: float | None = None) -> str:
+    """Create a signed presence heartbeat token scoped to (person, day) without exposing PIN."""
+    if not secret:
+        return ""
+    exp = int((now if now is not None else time.time()) + hours * 3600)
+    payload = _b64(json.dumps({"p": person, "d": day_str, "exp": exp}, separators=(",", ":")).encode("utf-8"))
+    sig = _b64(hmac.new(secret, b"presence:" + payload.encode("ascii"), hashlib.sha256).digest())
+    return f"{payload}.{sig}"
+
+
+def parse_presence_token(token: str, secret: bytes, now: float | None = None) -> dict | None:
+    """Verify signed presence heartbeat token."""
+    if not secret or not token or "." not in str(token):
+        return None
+    payload, sig = str(token).split(".", 1)
+    want = _b64(hmac.new(secret, b"presence:" + payload.encode("ascii"), hashlib.sha256).digest())
+    if not hmac.compare_digest(sig, want):
+        return None
+    try:
+        data = json.loads(_unb64(payload))
+    except Exception:
+        return None
+    cur = now if now is not None else time.time()
+    if not isinstance(data, dict) or not data.get("p") or not data.get("d") or data.get("exp", 0) < cur:
+        return None
+    return {"person": data["p"], "day": data["d"], "exp": data["exp"]}
+
+
 def records_token(admin_key: str) -> str:
     """Derive read-only records token. Returns empty string if admin_key is missing/weak."""
     want = str(admin_key or "")
@@ -157,9 +188,64 @@ def qr_status(secret: str, now: float | None = None, step_seconds: int = 60) -> 
     }
 
 
+def _wifi_escape(value: str) -> str:
+    """Escape special characters according to standard WIFI: QR code format."""
+    out = str(value or "")
+    for ch in ("\\", ";", ",", '"', ":"):
+        out = out.replace(ch, "\\" + ch)
+    return out
+
+
+def make_wifi_qr_payload(ssid: str, password: str = "", security: str = "WPA", hidden: bool = False) -> str:
+    """Build standard Android/iOS Wi-Fi QR code string (WIFI:T:WPA;S:...;P:...;;)."""
+    if not ssid:
+        return ""
+    sec = str(security or "WPA").upper()
+    if sec not in ("WPA", "WEP", "NOPASS"):
+        sec = "WPA"
+    if sec == "NOPASS" or not password:
+        sec = "NOPASS"
+        pw_part = ""
+    else:
+        pw_part = f"P:{_wifi_escape(password)};"
+    hidden_part = "H:true;" if hidden else ""
+    return f"WIFI:T:{sec};S:{_wifi_escape(ssid)};{pw_part}{hidden_part};"
+
+
+def ip_in_cidrs(ip_str: str, cidrs: list[str]) -> bool:
+    """Return True if ip_str falls inside any IPv4/IPv6 CIDR or exact IP in cidrs."""
+    if not ip_str or not cidrs:
+        return False
+    try:
+        addr = ipaddress.ip_address(str(ip_str).strip())
+    except ValueError:
+        return False
+    for raw in cidrs:
+        entry = str(raw or "").strip()
+        if not entry:
+            continue
+        try:
+            net = ipaddress.ip_network(entry, strict=False)
+            if addr in net:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def normalize_mac(mac: str) -> str:
+    """Normalize a MAC address to uppercase colon-separated AA:BB:CC:DD:EE:FF, or '' if invalid."""
+    if not mac:
+        return ""
+    hex_only = MAC_CLEAN_RE.sub("", str(mac)).upper()
+    if len(hex_only) != 12:
+        return ""
+    return ":".join(hex_only[i : i + 2] for i in range(0, 12, 2))
+
+
 def client_ip(req) -> str:
-    """Resolve client IP without trusting spoofable headers unless ATT_TRUST_PROXY=1."""
-    if os.environ.get("ATT_TRUST_PROXY") == "1":
+    """Resolve client IP without trusting spoofable headers unless behind Vercel or ATT_TRUST_PROXY=1."""
+    if os.environ.get("ATT_TRUST_PROXY") == "1" or os.environ.get("VERCEL"):
         forwarded = req.headers.get("X-Forwarded-For", "")
         if forwarded:
             return forwarded.split(",")[0].strip()[:64]

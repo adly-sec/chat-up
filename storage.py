@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 import urllib.request
 import uuid
@@ -18,6 +19,8 @@ import uuid
 log = logging.getLogger("att.storage")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS: set[str] = set()
 
 
 def _up_url() -> str | None:
@@ -58,6 +61,8 @@ def _db_path() -> str:
     state = os.environ.get("ATT_STATE")
     if state:
         return state + ".db" if state.endswith(".json") else state
+    if os.environ.get("VERCEL"):
+        return "/tmp/attendance.db"
     return os.path.join(HERE, "data", "attendance.db")
 
 
@@ -67,16 +72,20 @@ def _legacy_json_path() -> str | None:
 
 
 def _connect() -> sqlite3.Connection:
-    path = _db_path()
-    parent = os.path.dirname(os.path.abspath(path))
+    path = os.path.abspath(_db_path())
+    parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=15.0, isolation_level=None)
+    conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=10000")
-    _init_schema(conn)
+    conn.execute("PRAGMA busy_timeout=30000")
+    if path not in _INITIALIZED_DBS or not os.path.exists(path):
+        with _INIT_LOCK:
+            if path not in _INITIALIZED_DBS or not os.path.exists(path):
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                _init_schema(conn)
+                _INITIALIZED_DBS.add(path)
     return conn
 
 
@@ -133,6 +142,48 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             count INTEGER NOT NULL,
             reset_at REAL NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS presence_state (
+            person TEXT NOT NULL,
+            day TEXT NOT NULL,
+            status TEXT NOT NULL,
+            last_seen_ts REAL NOT NULL,
+            last_dist_m INTEGER,
+            last_acc_m INTEGER,
+            last_ip TEXT NOT NULL DEFAULT '',
+            mac TEXT NOT NULL DEFAULT '',
+            device_id TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'scan',
+            violation_count INTEGER NOT NULL DEFAULT 0,
+            last_alert_ts REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (person, day)
+        );
+        CREATE INDEX IF NOT EXISTS idx_presence_day ON presence_state(day);
+        CREATE INDEX IF NOT EXISTS idx_presence_mac ON presence_state(mac, day);
+        CREATE INDEX IF NOT EXISTS idx_presence_ip ON presence_state(last_ip, day);
+
+        CREATE TABLE IF NOT EXISTS router_leases (
+            ip TEXT PRIMARY KEY,
+            mac TEXT NOT NULL,
+            last_seen_ts REAL NOT NULL,
+            connected INTEGER NOT NULL DEFAULT 1
+        );
+
+        CREATE TABLE IF NOT EXISTS presence_alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            day TEXT NOT NULL,
+            time TEXT NOT NULL,
+            person TEXT NOT NULL,
+            name TEXT NOT NULL,
+            alert_type TEXT NOT NULL,
+            dist_m INTEGER,
+            ip TEXT NOT NULL DEFAULT '',
+            mac TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'heartbeat',
+            details TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_alerts_day ON presence_alerts(day, ts DESC);
         """
     )
     _maybe_migrate_legacy_json(conn)
@@ -629,3 +680,274 @@ def rate_limit_clear(bucket: str) -> None:
         conn.execute("DELETE FROM rate_limits WHERE bucket = ?", (bucket,))
     finally:
         conn.close()
+
+
+# ---------- Live Presence Tracking, Router Leases & Alerts ----------
+def upsert_router_lease(ip: str, mac: str, connected: bool, ts: float | None = None) -> None:
+    """Record the latest router-observed IP <-> MAC association."""
+    if not ip or not mac:
+        return
+    now = ts if ts is not None else time.time()
+    entry = {"ip": ip, "mac": mac, "last_seen_ts": now, "connected": bool(connected)}
+    if is_redis():
+        try:
+            _redis(["HSET", "att_router_leases", ip, json.dumps(entry)])
+        except Exception as exc:
+            log.warning("Redis lease update failed: %s", type(exc).__name__)
+        return
+
+    conn = _connect()
+    try:
+        conn.execute(
+            """
+            INSERT INTO router_leases (ip, mac, last_seen_ts, connected)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(ip) DO UPDATE SET mac = excluded.mac, last_seen_ts = excluded.last_seen_ts, connected = excluded.connected
+            """,
+            (ip, mac, now, 1 if connected else 0),
+        )
+    finally:
+        conn.close()
+
+
+def lookup_mac_by_ip(ip: str) -> str:
+    """Look up most recent router-reported MAC for an IP address."""
+    if not ip:
+        return ""
+    if is_redis():
+        try:
+            raw = _redis(["HGET", "att_router_leases", ip])
+            if raw:
+                return str(json.loads(raw).get("mac", ""))
+        except Exception:
+            return ""
+        return ""
+
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT mac FROM router_leases WHERE ip = ?", (ip,)).fetchone()
+        return row["mac"] if row else ""
+    finally:
+        conn.close()
+
+
+def upsert_presence(
+    *,
+    person: str,
+    day_str: str,
+    status: str,
+    ts: float,
+    dist_m: int | None = None,
+    acc_m: int | None = None,
+    ip: str = "",
+    mac: str = "",
+    device_id: str = "",
+    source: str = "scan",
+    increment_violation: bool = False,
+    mark_alert_ts: float | None = None,
+) -> dict:
+    """Update live presence state for (person, day) preserving existing bindings when omitted."""
+    if is_redis():
+        key = f"att_presence:{day_str}"
+        raw = _redis(["HGET", key, person])
+        prev = json.loads(raw) if raw else {}
+        updated = {
+            "person": person,
+            "day": day_str,
+            "status": status,
+            "last_seen_ts": ts,
+            "last_dist_m": dist_m if dist_m is not None else prev.get("last_dist_m"),
+            "last_acc_m": acc_m if acc_m is not None else prev.get("last_acc_m"),
+            "last_ip": ip or prev.get("last_ip", ""),
+            "mac": mac or prev.get("mac", ""),
+            "device_id": device_id or prev.get("device_id", ""),
+            "source": source,
+            "violation_count": int(prev.get("violation_count", 0)) + (1 if increment_violation else 0),
+            "last_alert_ts": mark_alert_ts if mark_alert_ts is not None else float(prev.get("last_alert_ts", 0)),
+        }
+        _redis(["HSET", key, person, json.dumps(updated, ensure_ascii=False)])
+        _redis(["EXPIRE", key, 86400 * 7])
+        return updated
+
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        prev = conn.execute(
+            "SELECT * FROM presence_state WHERE person = ? AND day = ?",
+            (person, day_str),
+        ).fetchone()
+        prev_d = dict(prev) if prev else {}
+        updated = {
+            "person": person,
+            "day": day_str,
+            "status": status,
+            "last_seen_ts": ts,
+            "last_dist_m": dist_m if dist_m is not None else prev_d.get("last_dist_m"),
+            "last_acc_m": acc_m if acc_m is not None else prev_d.get("last_acc_m"),
+            "last_ip": ip or prev_d.get("last_ip", ""),
+            "mac": mac or prev_d.get("mac", ""),
+            "device_id": device_id or prev_d.get("device_id", ""),
+            "source": source,
+            "violation_count": int(prev_d.get("violation_count", 0)) + (1 if increment_violation else 0),
+            "last_alert_ts": mark_alert_ts if mark_alert_ts is not None else float(prev_d.get("last_alert_ts", 0)),
+        }
+        conn.execute(
+            """
+            INSERT INTO presence_state
+            (person, day, status, last_seen_ts, last_dist_m, last_acc_m, last_ip, mac, device_id, source, violation_count, last_alert_ts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(person, day) DO UPDATE SET
+                status = excluded.status,
+                last_seen_ts = excluded.last_seen_ts,
+                last_dist_m = excluded.last_dist_m,
+                last_acc_m = excluded.last_acc_m,
+                last_ip = excluded.last_ip,
+                mac = excluded.mac,
+                device_id = excluded.device_id,
+                source = excluded.source,
+                violation_count = excluded.violation_count,
+                last_alert_ts = excluded.last_alert_ts
+            """,
+            (
+                updated["person"],
+                updated["day"],
+                updated["status"],
+                updated["last_seen_ts"],
+                updated["last_dist_m"],
+                updated["last_acc_m"],
+                updated["last_ip"],
+                updated["mac"],
+                updated["device_id"],
+                updated["source"],
+                updated["violation_count"],
+                updated["last_alert_ts"],
+            ),
+        )
+        conn.execute("COMMIT")
+        return updated
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def get_presence_map(day_str: str) -> dict[str, dict]:
+    """Return mapping person_id -> presence dict for a given day."""
+    if is_redis():
+        try:
+            raw_list = _redis(["HGETALL", f"att_presence:{day_str}"]) or []
+            out = {}
+            for i in range(0, len(raw_list) - 1, 2):
+                out[raw_list[i]] = json.loads(raw_list[i + 1])
+            return out
+        except Exception:
+            return {}
+
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT * FROM presence_state WHERE day = ?", (day_str,)).fetchall()
+        return {r["person"]: dict(r) for r in rows}
+    finally:
+        conn.close()
+
+
+def find_presence_by_device(day_str: str, *, mac: str = "", ip: str = "") -> dict | None:
+    """Find a person's active presence state for day_str by MAC or IP."""
+    pmap = get_presence_map(day_str)
+    if mac:
+        for entry in pmap.values():
+            if entry.get("mac") and entry["mac"].upper() == mac.upper():
+                return entry
+    if ip:
+        for entry in pmap.values():
+            if entry.get("last_ip") and entry["last_ip"] == ip:
+                return entry
+    return None
+
+
+def append_presence_alert(
+    *,
+    ts: float,
+    day_str: str,
+    time_str: str,
+    person: str,
+    name: str,
+    alert_type: str,
+    dist_m: int | None = None,
+    ip: str = "",
+    mac: str = "",
+    source: str = "heartbeat",
+    details: str = "",
+) -> dict:
+    entry = {
+        "ts": ts,
+        "day": day_str,
+        "time": time_str,
+        "person": person,
+        "name": name,
+        "alert_type": alert_type,
+        "dist_m": dist_m,
+        "ip": ip,
+        "mac": mac,
+        "source": source,
+        "details": details,
+    }
+    if is_redis():
+        try:
+            _redis(["RPUSH", "att_alerts_list", json.dumps(entry, ensure_ascii=False)])
+            _redis(["LTRIM", "att_alerts_list", -2000, -1])
+        except Exception as exc:
+            log.warning("Redis alert append failed: %s", type(exc).__name__)
+        return entry
+
+    conn = _connect()
+    try:
+        conn.execute(
+            """
+            INSERT INTO presence_alerts (ts, day, time, person, name, alert_type, dist_m, ip, mac, source, details)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (ts, day_str, time_str, person, name, alert_type, dist_m, ip, mac, source, details),
+        )
+    finally:
+        conn.close()
+    return entry
+
+
+def list_presence_alerts(day_filter: str | None = None, limit: int = 100) -> list[dict]:
+    if is_redis():
+        items = _redis(["LRANGE", "att_alerts_list", -500, -1]) or []
+        out = []
+        for raw in reversed(items):
+            try:
+                row = json.loads(raw)
+                if not day_filter or day_filter == "all" or row.get("day") == day_filter:
+                    out.append(row)
+                if len(out) >= limit:
+                    break
+            except Exception:
+                continue
+        return out
+
+    conn = _connect()
+    try:
+        if day_filter and day_filter != "all":
+            rows = conn.execute(
+                "SELECT ts, day, time, person, name, alert_type, dist_m, ip, mac, source, details "
+                "FROM presence_alerts WHERE day = ? ORDER BY ts DESC LIMIT ?",
+                (day_filter, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT ts, day, time, person, name, alert_type, dist_m, ip, mac, source, details "
+                "FROM presence_alerts ORDER BY ts DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+

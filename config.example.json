@@ -3,11 +3,27 @@
     "lat": 27.1869,
     "lon": 31.1837
   },
-  "radius_m": 200,
+  "radius_m": 150,
   "max_accuracy_m": 100,
   "min_gap_seconds": 120,
   "work_start": "09:00",
   "grace_minutes": 15,
+  "wifi": {
+    "ssid": "FSE-Assiut-Attendance",
+    "password": "REPLACE_WITH_COLLEGE_WIFI_PASSWORD",
+    "security": "WPA",
+    "hidden": false,
+    "require_wifi": true,
+    "allowed_cidrs": [
+      "192.168.10.0/24",
+      "10.0.0.0/24"
+    ],
+    "captive_portal_url": "https://attendance.your-college.edu.eg/",
+    "webhook_secret": "REPLACE_WITH_32_CHAR_ROUTER_SECRET",
+    "heartbeat_interval_seconds": 120,
+    "heartbeat_timeout_seconds": 360,
+    "alert_cooldown_seconds": 600
+  },
   "require_qr": false,
   "qr_step_seconds": 60,
   "admin_key": "REPLACE_WITH_AT_LEAST_32_RANDOM_CHARS",
@@ -20,6 +36,7 @@
       "name": "د. أحمد علي",
       "title": "أستاذ مساعد",
       "greet": "صباح الخير يا دكتور",
+      "mac": "AA:BB:CC:DD:EE:FF",
       "pin": "scrypt:REPLACE_USING_scripts/hash_credentials.py"
     }
   }

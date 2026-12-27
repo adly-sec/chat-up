@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   CalendarDays,
   CheckCircle2,
   Clock3,
@@ -12,10 +13,18 @@ import {
   Search,
   Settings2,
   Users,
+  Wifi,
   XCircle,
 } from 'lucide-react';
 import { api, downloadCsv } from '../api';
-import { FACULTY, formatDuration, methodLabel } from '../constants';
+import {
+  alertTypeLabel,
+  DEFAULT_RADIUS_M,
+  FACULTY,
+  formatDuration,
+  methodLabel,
+  zoneStatusMeta,
+} from '../constants';
 import FacultyHeader from './FacultyHeader';
 import MapPanel from './MapPanel';
 import QrKioskPanel from './QrKioskPanel';
@@ -26,14 +35,16 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
     people: [],
     records: [],
     summary: [],
-    radius_m: 200,
+    alerts: [],
+    wifi: {},
+    radius_m: DEFAULT_RADIUS_M,
     work_start: '09:00',
     grace_minutes: 15,
     server_day: '',
   });
   const [connState, setConnState] = useState({ ok: true, label: 'جارٍ التحميل…' });
   const [day, setDay] = useState('');
-  const [tab, setTab] = useState('today'); // 'today' | 'all' | 'qr' | 'manage'
+  const [tab, setTab] = useState('today');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const initializedDay = useRef(false);
@@ -68,20 +79,31 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
   useEffect(() => {
     if (tab === 'today' || tab === 'all') {
       load();
-      const timer = setInterval(load, 60000);
+      const timer = setInterval(load, 30000);
       return () => clearInterval(timer);
     }
     return undefined;
   }, [load, tab]);
 
   const summary = data.summary || [];
+  const alerts = data.alerts || [];
 
   const stats = useMemo(() => {
     const inside = summary.filter((x) => x.status === 'present').length;
     const left = summary.filter((x) => x.status === 'departed').length;
     const absent = summary.filter((x) => x.status === 'absent').length;
     const late = summary.filter((x) => x.late_minutes > 0).length;
-    return { total: data.people?.length || 0, inside, left, absent, late };
+    const zoneAlerts = summary.filter(
+      (x) => x.live_zone && zoneStatusMeta(x.live_zone.status).alert
+    ).length;
+    return {
+      total: data.people?.length || 0,
+      inside,
+      left,
+      absent,
+      late,
+      zoneAlerts,
+    };
   }, [summary, data.people]);
 
   const filteredSummary = useMemo(() => {
@@ -89,7 +111,19 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
     return summary.filter((row) => {
       if (statusFilter !== 'all') {
         if (statusFilter === 'late' && !(row.late_minutes > 0)) return false;
-        if (statusFilter !== 'late' && row.status !== statusFilter) return false;
+        if (
+          statusFilter === 'alerts' &&
+          !(row.live_zone && zoneStatusMeta(row.live_zone.status).alert)
+        ) {
+          return false;
+        }
+        if (
+          statusFilter !== 'late' &&
+          statusFilter !== 'alerts' &&
+          row.status !== statusFilter
+        ) {
+          return false;
+        }
       }
       if (!q) return true;
       return (
@@ -123,12 +157,13 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
           'الاسم',
           'الصفة',
           'الحالة',
+          'حالة النطاق المباشر',
           'أول حضور',
           'آخر انصراف',
           'مدة العمل (دقيقة)',
           'التأخير (دقيقة)',
           'المسافة (م)',
-          'عدد الحركات',
+          'مخالفات النطاق',
           'الإشعار',
         ],
       ];
@@ -139,17 +174,21 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
             : row.status === 'departed'
               ? 'انصرف'
               : 'لم يسجل';
+        const zoneLabel = row.live_zone
+          ? zoneStatusMeta(row.live_zone.status).label
+          : '';
         lines.push([
           day || data.server_day,
           row.name,
           row.title || '',
           statusAr,
+          zoneLabel,
           row.first_arrival || '',
           row.last_departure || '',
           row.work_minutes,
           row.late_minutes,
           row.dist_m ?? '',
-          row.events_count,
+          row.live_zone?.violation_count ?? 0,
           row.emailed === null ? '' : row.emailed ? 'تم' : 'لم يتم',
         ]);
       });
@@ -195,6 +234,12 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
           <span className={`connection ${connState.ok ? 'online' : 'offline'}`}>
             <i /> {connState.label}
           </span>
+          {data.wifi?.ssid && (
+            <span className="user-pill">
+              <Wifi size={12} style={{ verticalAlign: 'middle', marginInlineEnd: 4 }} />
+              {data.wifi.ssid} · {data.radius_m || DEFAULT_RADIUS_M} م
+            </span>
+          )}
           <span className="user-pill">
             {session.name} · {session.role === 'admin' ? 'مسؤول' : 'عرض فقط'}
           </span>
@@ -210,15 +255,15 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
       <main className="admin-main">
         <div className="toolbar">
           <div>
-            <h1>لوحة متابعة الحضور</h1>
+            <h1>لوحة متابعة الحضور والنطاق</h1>
             <p className="muted">
               {tab === 'all'
                 ? 'سجل كافة الحركات التاريخية'
                 : tab === 'qr'
-                  ? 'شاشة رمز QR المتجدد لمدخل الكلية'
+                  ? 'رمز QR للاتصال بواي فاي الكلية وبوابة Captive Portal'
                   : tab === 'manage'
-                    ? 'إدارة الأعضاء والتسجيل اليدوي وسجل التدقيق'
-                    : `ملخص يوم ${day || data.server_day || '…'} · بداية الدوام ${data.work_start || '09:00'}`}
+                    ? 'إدارة الأعضاء (وربط عناوين MAC) والتسجيل اليدوي وسجل التدقيق'
+                    : `ملخص يوم ${day || data.server_day || '…'} · نطاق ${data.radius_m || DEFAULT_RADIUS_M} متر · بداية الدوام ${data.work_start || '09:00'}`}
             </p>
           </div>
           <div className="toolbar-controls">
@@ -247,7 +292,7 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
               className={tab === 'qr' ? 'tab active' : 'tab'}
               onClick={() => setTab('qr')}
             >
-              <QrCode size={15} /> شاشة QR
+              <QrCode size={15} /> QR الواي فاي
             </button>
             {session.role === 'admin' && (
               <button
@@ -281,12 +326,18 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
 
         {tab === 'today' && (
           <>
-            <div className="stats-grid">
+            <div className="stats-grid six-cols">
               <Stat icon={<Users />} label="إجمالي الأسماء" value={stats.total} />
               <Stat icon={<CheckCircle2 />} label="حاضر حالياً" value={stats.inside} />
               <Stat icon={<LogOut />} label="انصرف" value={stats.left} />
               <Stat icon={<XCircle />} label="لم يسجل" value={stats.absent} />
               <Stat icon={<Clock3 />} label="متأخر اليوم" value={stats.late} />
+              <Stat
+                icon={<AlertTriangle />}
+                label="تنبيهات النطاق"
+                value={stats.zoneAlerts}
+                danger={stats.zoneAlerts > 0}
+              />
             </div>
 
             <div className="dashboard-grid">
@@ -315,6 +366,7 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
                   >
                     <option value="all">كل الحالات</option>
                     <option value="present">حاضر حالياً</option>
+                    <option value="alerts">خارج النطاق / منفصل</option>
                     <option value="departed">انصرف</option>
                     <option value="absent">لم يسجل</option>
                     <option value="late">متأخر</option>
@@ -327,56 +379,86 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
                       <tr>
                         <th>الاسم</th>
                         <th>الحالة</th>
+                        <th>متابعة النطاق</th>
                         <th>أول حضور</th>
                         <th>آخر انصراف</th>
                         <th>مدة العمل</th>
                         <th>التأخير</th>
                         <th>المسافة</th>
-                        <th>الإشعار</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredSummary.map((row) => (
-                        <tr key={row.id}>
-                          <td>
-                            <b>{row.name}</b>
-                            {row.has_manual && (
-                              <span className="badge badge-warn" style={{ marginInlineStart: 6 }}>
-                                يدوي
+                      {filteredSummary.map((row) => {
+                        const zoneMeta = row.live_zone
+                          ? zoneStatusMeta(row.live_zone.status)
+                          : null;
+                        return (
+                          <tr key={row.id}>
+                            <td>
+                              <b>{row.name}</b>
+                              {row.has_manual && (
+                                <span
+                                  className="badge badge-warn"
+                                  style={{ marginInlineStart: 6 }}
+                                >
+                                  يدوي
+                                </span>
+                              )}
+                            </td>
+                            <td>
+                              <span className={`status-tag ${row.status}`}>
+                                {row.status === 'present'
+                                  ? 'حاضر'
+                                  : row.status === 'departed'
+                                    ? 'انصرف'
+                                    : 'لم يسجل'}
                               </span>
-                            )}
-                          </td>
-                          <td>
-                            <span className={`status-tag ${row.status}`}>
-                              {row.status === 'present'
-                                ? 'حاضر'
-                                : row.status === 'departed'
-                                  ? 'انصرف'
-                                  : 'لم يسجل'}
-                            </span>
-                          </td>
-                          <td>{row.first_arrival || '—'}</td>
-                          <td>{row.last_departure || '—'}</td>
-                          <td>{formatDuration(row.work_minutes)}</td>
-                          <td>
-                            {row.late_minutes > 0 ? (
-                              <span className="badge badge-red">+{row.late_minutes} د</span>
-                            ) : row.first_arrival ? (
-                              <span className="badge badge-green">في الموعد</span>
-                            ) : (
-                              '—'
-                            )}
-                          </td>
-                          <td>{row.dist_m != null ? `${row.dist_m} م` : '—'}</td>
-                          <td>
-                            {row.emailed === null
-                              ? '—'
-                              : row.emailed
-                                ? 'تم الإرسال'
-                                : 'لم يرسل'}
-                          </td>
-                        </tr>
-                      ))}
+                            </td>
+                            <td>
+                              {zoneMeta ? (
+                                <div className="zone-cell">
+                                  <span className={`badge ${zoneMeta.cls}`}>
+                                    {zoneMeta.label}
+                                  </span>
+                                  {row.live_zone.last_seen_time && (
+                                    <small className="zone-sub">
+                                      {row.live_zone.last_seen_time} ·{' '}
+                                      {row.live_zone.source === 'router'
+                                        ? 'راوتر'
+                                        : row.live_zone.source === 'heartbeat'
+                                          ? 'نبضة'
+                                          : 'مسح'}
+                                    </small>
+                                  )}
+                                </div>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                            <td>{row.first_arrival || '—'}</td>
+                            <td>{row.last_departure || '—'}</td>
+                            <td>{formatDuration(row.work_minutes)}</td>
+                            <td>
+                              {row.late_minutes > 0 ? (
+                                <span className="badge badge-red">
+                                  +{row.late_minutes} د
+                                </span>
+                              ) : row.first_arrival ? (
+                                <span className="badge badge-green">في الموعد</span>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                            <td>
+                              {row.live_zone?.dist_m != null
+                                ? `${row.live_zone.dist_m} م`
+                                : row.dist_m != null
+                                  ? `${row.dist_m} م`
+                                  : '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
                       {!filteredSummary.length && (
                         <tr>
                           <td colSpan="8" className="empty">
@@ -390,13 +472,46 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
               </section>
 
               <div className="side-column">
+                <section className="panel">
+                  <div className="panel-title">
+                    <h2>
+                      <AlertTriangle size={18} /> تنبيهات النطاق والشبكة
+                    </h2>
+                    <span>{alerts.length} تنبيه</span>
+                  </div>
+                  <div className="activity-list">
+                    {alerts.slice(0, 8).map((a, idx) => (
+                      <div className="activity" key={`${a.ts}-${idx}`}>
+                        <span
+                          className={`activity-dot ${
+                            a.alert_type === 'returned' ? 'arrival' : 'alert'
+                          }`}
+                        />
+                        <div>
+                          <b>
+                            {a.name} · {alertTypeLabel(a.alert_type)}
+                          </b>
+                          <small>
+                            {a.details || (a.dist_m != null ? `${a.dist_m} متر` : '')}
+                          </small>
+                        </div>
+                        <time>{a.time}</time>
+                      </div>
+                    ))}
+                    {!alerts.length && (
+                      <p className="muted">لا توجد مخالفات خروج أو انفصال عن الشبكة اليوم.</p>
+                    )}
+                  </div>
+                </section>
+
                 <MapPanel radius={data.radius_m} />
+
                 <section className="panel">
                   <h2>آخر الحركات</h2>
                   <div className="activity-list">
                     {[...(data.records || [])]
                       .sort((a, b) => b.ts - a.ts)
-                      .slice(0, 10)
+                      .slice(0, 8)
                       .map((r, i) => (
                         <div className="activity" key={r.id || `${r.ts}-${i}`}>
                           <span className={`activity-dot ${r.kind}`} />
@@ -488,7 +603,7 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
                       <td>
                         <span
                           className={`badge ${
-                            r.method === 'qr+gps'
+                            r.method?.includes('wifi') || r.method === 'qr+gps'
                               ? 'badge-green'
                               : r.method === 'manual'
                                 ? 'badge-warn'
@@ -533,9 +648,9 @@ export default function AdminDashboard({ session, onLogout, onSessionExpired }) 
   );
 }
 
-function Stat({ icon, label, value }) {
+function Stat({ icon, label, value, danger = false }) {
   return (
-    <div className="stat-card">
+    <div className={`stat-card ${danger ? 'stat-danger' : ''}`}>
       <div className="stat-icon">{icon}</div>
       <div>
         <strong>{value}</strong>

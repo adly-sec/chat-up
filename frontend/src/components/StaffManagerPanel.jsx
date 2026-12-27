@@ -22,6 +22,7 @@ export default function StaffManagerPanel({
     name: '',
     title: '',
     greet: '',
+    mac: '',
     pin: '',
   });
   const [editing, setEditing] = useState(false);
@@ -74,7 +75,7 @@ export default function StaffManagerPanel({
       }
       setFeedback({ type: data.ok ? 'success' : 'error', text: data.message });
       if (data.ok) {
-        setForm({ id: '', name: '', title: '', greet: '', pin: '' });
+        setForm({ id: '', name: '', title: '', greet: '', mac: '', pin: '' });
         setEditing(false);
         await loadAll();
         onChanged?.();
@@ -146,7 +147,7 @@ export default function StaffManagerPanel({
               className="ghost"
               onClick={() => {
                 setEditing(false);
-                setForm({ id: '', name: '', title: '', greet: '', pin: '' });
+                setForm({ id: '', name: '', title: '', greet: '', mac: '', pin: '' });
               }}
             >
               إلغاء التعديل
@@ -203,14 +204,26 @@ export default function StaffManagerPanel({
               />
             </div>
           </div>
-          <div>
-            <label htmlFor="st-greet">رسالة ترحيب مخصصة عند الحضور (اختياري)</label>
-            <input
-              id="st-greet"
-              value={form.greet}
-              onChange={(e) => setForm({ ...form, greet: e.target.value })}
-              placeholder="صباح الخير يا دكتور"
-            />
+          <div className="form-row">
+            <div>
+              <label htmlFor="st-mac">عنوان MAC للهاتف (اختياري لمتابعة الراوتر)</label>
+              <input
+                id="st-mac"
+                value={form.mac}
+                onChange={(e) => setForm({ ...form, mac: e.target.value })}
+                placeholder="AA:BB:CC:DD:EE:FF"
+                dir="ltr"
+              />
+            </div>
+            <div>
+              <label htmlFor="st-greet">رسالة ترحيب مخصصة (اختياري)</label>
+              <input
+                id="st-greet"
+                value={form.greet}
+                onChange={(e) => setForm({ ...form, greet: e.target.value })}
+                placeholder="صباح الخير يا دكتور"
+              />
+            </div>
           </div>
           <button type="submit" className="primary" disabled={busy}>
             {editing ? 'تحديث البيانات' : 'حفظ العضو'}
@@ -224,6 +237,7 @@ export default function StaffManagerPanel({
                 <th>المعرف</th>
                 <th>الاسم</th>
                 <th>الصفة</th>
+                <th>MAC</th>
                 <th>تشفير PIN</th>
                 <th>إجراء</th>
               </tr>
@@ -236,6 +250,7 @@ export default function StaffManagerPanel({
                     <b>{item.name}</b>
                   </td>
                   <td>{item.title || '—'}</td>
+                  <td dir="ltr">{item.mac || '—'}</td>
                   <td>
                     <span className={`badge ${item.pin_hashed ? 'badge-green' : 'badge-warn'}`}>
                       {item.pin_hashed ? 'مشفر scrypt' : item.has_pin ? 'نصي قديم' : 'بدون'}
@@ -254,6 +269,7 @@ export default function StaffManagerPanel({
                             name: item.name,
                             title: item.title || '',
                             greet: item.greet || '',
+                            mac: item.mac || '',
                             pin: '',
                           });
                         }}
@@ -274,7 +290,7 @@ export default function StaffManagerPanel({
               ))}
               {!staff.length && (
                 <tr>
-                  <td colSpan="5" className="empty">
+                  <td colSpan="6" className="empty">
                     لا يوجد أعضاء مسجلون
                   </td>
                 </tr>

@@ -138,7 +138,8 @@ def dispatch_event(
     if not has_notification_channel(c):
         return False, False
 
-    sync_mode = os.environ.get("ATT_SYNC_EMAIL", "0") == "1"
+    default_sync = "1" if os.environ.get("VERCEL") else "0"
+    sync_mode = os.environ.get("ATT_SYNC_EMAIL", default_sync) == "1"
     if sync_mode:
         ok = send_event(c, name, kind, t, date, dist, acc, subject, body)
         on_result(record_id, ok)
